@@ -698,35 +698,87 @@ async def upload_document_to_case(
         # ----------------------------------------------------
         # ADGANGSKODE (valgfri)
         # ----------------------------------------------------
+        # ----------------------------------------------------
+        # ADGANGSKODE (valgfri)
+        # ----------------------------------------------------
         if access_code is not None:
             if not isinstance(access_code, str) or not access_code.strip():
-                raise ValueError("access_code skal være en ikke-tom tekst eller None.")
-            ønsket_kode = access_code.strip()
-            # ID'ets profil-prefix kan variere. Brug det verificerede field-suffix.
-            adgangskode_felt = page.locator(
-                'select[id$="_field_ce09576ed8014c5384dc06cd1b9a04b4"]'
-            )
-            await expect(adgangskode_felt).to_have_count(1, timeout=timeout_ms)
-            await expect(adgangskode_felt).to_be_visible(timeout=timeout_ms)
-            valgmuligheder = await adgangskode_felt.locator("option").evaluate_all(
-                "els => els.map(e => ({value: e.value, label: e.textContent.trim()}))"
-            )
-            matches = [
-                option for option in valgmuligheder
-                if option["value"].casefold() == ønsket_kode.casefold()
-                or option["label"].casefold() == ønsket_kode.casefold()
-            ]
-            if len(matches) != 1 or not matches[0]["value"]:
-                raise RuntimeError(
-                    f"Adgangskode {ønsket_kode!r} findes ikke entydigt i Acadre. "
-                    "Dokumentet gemmes ikke."
+                raise ValueError(
+                    "access_code skal være en ikke-tom tekst eller None."
                 )
-            await adgangskode_felt.select_option(value=matches[0]["value"])
-            await expect(adgangskode_felt).to_have_value(
-                matches[0]["value"], timeout=timeout_ms
-            )
-            logger.info("Adgangskode valgt og verificeret: %s", matches[0]["label"])
 
+            # Udvid Sikkerhed, hvis sektionen er lukket.
+            sikkerhed_knap = page.locator(
+                'a[data-toggle="collapse"][href="#-section-content-3"]'
+            )
+
+            await expect(sikkerhed_knap).to_have_count(
+                1,
+                timeout=timeout_ms,
+            )
+
+            if await sikkerhed_knap.get_attribute("aria-expanded") == "false":
+                await sikkerhed_knap.click()
+
+            await expect(sikkerhed_knap).to_have_attribute(
+                "aria-expanded",
+                "true",
+                timeout=timeout_ms,
+            )
+
+            # Find adgangskodefeltet i den åbne Sikkerhed-sektion.
+            adgangskode_felt = page.locator(
+                'select[id$="_field_c0ca7fcb06a64c77b858a4ad2b0934c9"]'
+            )
+
+            await expect(adgangskode_felt).to_have_count(
+                1,
+                timeout=timeout_ms,
+            )
+
+            await expect(adgangskode_felt).to_be_visible(
+                timeout=timeout_ms,
+            )
+
+            # Kontrollér, at BS - Borgersag er tilgængelig.
+            muligheder = await adgangskode_felt.locator(
+                "option"
+            ).evaluate_all(
+                """elements => elements.map(element => ({
+                    value: element.value,
+                    text: element.textContent.trim()
+                }))"""
+            )
+
+            matches = [
+                mulighed
+                for mulighed in muligheder
+                if (
+                    mulighed["value"] == "BS"
+                    and mulighed["text"] == "BS - Borgersag"
+                )
+            ]
+
+            if len(matches) != 1:
+                raise RuntimeError(
+                    "Adgangskoden 'BS - Borgersag' findes ikke "
+                    "i Acadre. Dokumentet gemmes ikke."
+                )
+
+            # Vælg adgangskoden.
+            await adgangskode_felt.select_option(
+                value="BS"
+            )
+
+            # Verificér valget.
+            await expect(adgangskode_felt).to_have_value(
+                "BS",
+                timeout=timeout_ms,
+            )
+
+            logger.info(
+                "Adgangskode valgt og verificeret: BS - Borgersag"
+            )
         # ----------------------------------------------------
         # STATUS
         # ----------------------------------------------------

@@ -87,3 +87,15 @@ class DocumentSelectors:
         'div[data-control="strip"].alert-success '
         '.strip__content'
     )
+    
+    SECURITY_SECTION_TOGGLE = (
+        'a[data-toggle="collapse"][href="#-section-content-3"]'
+    )
+
+    SECURITY_SECTION_CONTENT = (
+        '[id="-section-content-3"]'
+    )
+
+    ACCESS_CODE = (
+        'select[id$="_field_c0ca7fcb06a64c77b858a4ad2b0934c9"]'
+    )
