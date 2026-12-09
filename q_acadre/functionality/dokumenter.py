@@ -137,9 +137,6 @@ async def _select_import_file_mode(
     )
 
     if not await import_radio.is_checked():
-        logger.info(
-            "Vælger Acadre-radioknappen 'Importer fil'."
-        )
         await import_radio.check()
 
     await expect(
@@ -161,9 +158,6 @@ async def _select_import_file_mode(
             timeout=timeout_ms,
         )
 
-    logger.info(
-        "Acadre er sat til 'Importer fil'."
-    )
 
 
 # ============================================================
@@ -234,10 +228,6 @@ async def _wait_for_visible_uploaded_file(
             f"Synlige small-elementer: {visible_small_texts}"
         ) from error
 
-    logger.info(
-        "Acadre viser den importerede fil '%s'.",
-        normalized_file_name,
-    )
 
 
 # ============================================================
@@ -533,7 +523,7 @@ async def upload_document_to_case(
         )
 
         logger.info(
-            "Filen '%s' er valgt til import.",
+            "Filen '%s' er vedhæftet",
             resolved_file_path.name,
         )
 
@@ -1267,9 +1257,6 @@ async def _clear_existing_caseworker(
             f"Sagsbehandlergruppens HTML:\n{group_html}"
         )
 
-    logger.info(
-        "Eksisterende Acadre-sagsbehandler er fjernet."
-    )
 
 
 # ============================================================
@@ -1336,13 +1323,6 @@ async def _fill_caseworker(
         1,
         maximum_attempts + 1,
     ):
-        logger.info(
-            "Udfylder Acadre-sagsbehandler med '%s' "
-            "(forsøg %s/%s).",
-            normalized_caseworker,
-            attempt_number,
-            maximum_attempts,
-        )
 
         await _clear_existing_caseworker(
             page=page,
@@ -1467,10 +1447,6 @@ async def _fill_caseworker(
         )
 
         if matched:
-            logger.info(
-                "Acadre-sagsbehandleren blev valideret: '%s'.",
-                normalized_caseworker,
-            )
             return
 
         logger.warning(
