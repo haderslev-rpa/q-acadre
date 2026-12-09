@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 from pathlib import Path
@@ -373,6 +374,7 @@ async def upload_document_to_case(
     journal_date: str,
     timeout_ms: int = 120_000,
     access_code: str | None = None,
+    bekraeft_foer_oprettelse: bool = False,
 ) -> dict[str, Any]:
     """
     Åbner Opret dokument, vælger "Importer fil", udfylder
@@ -819,6 +821,23 @@ async def upload_document_to_case(
             ),
             always=True,
         )
+
+        # Valgfrit manuelt stop umiddelbart før Acadre gemmer dokumentet.
+        # Der oprettes intet dokument, medmindre brugeren skriver GEM.
+        if bekraeft_foer_oprettelse:
+            try:
+                svar = await asyncio.to_thread(
+                    input,
+                    "Skriv GEM for at gemme dokumentet i Acadre: ",
+                )
+            except EOFError as error:
+                raise RuntimeError(
+                    "Ingen godkendelse. Dokumentet blev ikke gemt."
+                ) from error
+            if svar.strip() != "GEM":
+                raise RuntimeError(
+                    "Dokumentimporten blev afbrudt. Dokumentet blev ikke gemt."
+                )
 
         try:
             await save_button.click()
