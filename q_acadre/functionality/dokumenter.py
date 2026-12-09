@@ -698,9 +698,6 @@ async def upload_document_to_case(
         # ----------------------------------------------------
         # ADGANGSKODE (valgfri)
         # ----------------------------------------------------
-        # ----------------------------------------------------
-        # ADGANGSKODE (valgfri)
-        # ----------------------------------------------------
         if access_code is not None:
             if not isinstance(access_code, str) or not access_code.strip():
                 raise ValueError(
@@ -709,7 +706,7 @@ async def upload_document_to_case(
 
             # Udvid Sikkerhed, hvis sektionen er lukket.
             sikkerhed_knap = page.locator(
-                'a[data-toggle="collapse"][href="#-section-content-3"]'
+                DocumentSelectors.SECURITY_SECTION_TOGGLE
             )
 
             await expect(sikkerhed_knap).to_have_count(
@@ -728,7 +725,7 @@ async def upload_document_to_case(
 
             # Find adgangskodefeltet i den åbne Sikkerhed-sektion.
             adgangskode_felt = page.locator(
-                'select[id$="_field_c0ca7fcb06a64c77b858a4ad2b0934c9"]'
+                DocumentSelectors.ACCESS_CODE
             )
 
             await expect(adgangskode_felt).to_have_count(
@@ -765,12 +762,10 @@ async def upload_document_to_case(
                     "i Acadre. Dokumentet gemmes ikke."
                 )
 
-            # Vælg adgangskoden.
             await adgangskode_felt.select_option(
                 value="BS"
             )
 
-            # Verificér valget.
             await expect(adgangskode_felt).to_have_value(
                 "BS",
                 timeout=timeout_ms,
