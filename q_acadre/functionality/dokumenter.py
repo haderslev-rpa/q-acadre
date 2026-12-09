@@ -714,8 +714,30 @@ async def upload_document_to_case(
                 timeout=timeout_ms,
             )
 
-            if await sikkerhed_knap.get_attribute("aria-expanded") == "false":
-                await sikkerhed_knap.click()
+            # Udvid Sikkerhed via DOM-klik.
+            if await sikkerhed_knap.get_attribute("aria-expanded") != "true":
+
+                logger.info("Udvider Sikkerhed via DOM-klik.")
+
+                await sikkerhed_knap.evaluate(
+                    "(element) => element.click()"
+                )
+
+            # Kontrollér, at Sikkerhed faktisk er åbnet.
+            await expect(sikkerhed_knap).to_have_attribute(
+                "aria-expanded",
+                "true",
+                timeout=10_000,
+            )
+
+            # Kontrollér, at adgangskodefeltet er synligt.
+            adgangskode_felt = page.locator(
+                DocumentSelectors.ACCESS_CODE
+            )
+
+            await expect(adgangskode_felt).to_be_visible(
+                timeout=10_000,
+            )
 
             await expect(sikkerhed_knap).to_have_attribute(
                 "aria-expanded",
