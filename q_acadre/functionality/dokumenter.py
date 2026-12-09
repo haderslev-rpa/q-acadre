@@ -372,6 +372,7 @@ async def upload_document_to_case(
     document_date: str,
     journal_date: str,
     timeout_ms: int = 120_000,
+    access_code: str | None = None,
 ) -> dict[str, Any]:
     """
     Åbner Opret dokument, vælger "Importer fil", udfylder
@@ -691,6 +692,38 @@ async def upload_document_to_case(
             public_access,
             timeout=timeout_ms,
         )
+
+        # ----------------------------------------------------
+        # ADGANGSKODE (valgfri)
+        # ----------------------------------------------------
+        if access_code is not None:
+            if not isinstance(access_code, str) or not access_code.strip():
+                raise ValueError("access_code skal være en ikke-tom tekst eller None.")
+            ønsket_kode = access_code.strip()
+            # ID'ets profil-prefix kan variere. Brug det verificerede field-suffix.
+            adgangskode_felt = page.locator(
+                'select[id$="_field_ce09576ed8014c5384dc06cd1b9a04b4"]'
+            )
+            await expect(adgangskode_felt).to_have_count(1, timeout=timeout_ms)
+            await expect(adgangskode_felt).to_be_visible(timeout=timeout_ms)
+            valgmuligheder = await adgangskode_felt.locator("option").evaluate_all(
+                "els => els.map(e => ({value: e.value, label: e.textContent.trim()}))"
+            )
+            matches = [
+                option for option in valgmuligheder
+                if option["value"].casefold() == ønsket_kode.casefold()
+                or option["label"].casefold() == ønsket_kode.casefold()
+            ]
+            if len(matches) != 1 or not matches[0]["value"]:
+                raise RuntimeError(
+                    f"Adgangskode {ønsket_kode!r} findes ikke entydigt i Acadre. "
+                    "Dokumentet gemmes ikke."
+                )
+            await adgangskode_felt.select_option(value=matches[0]["value"])
+            await expect(adgangskode_felt).to_have_value(
+                matches[0]["value"], timeout=timeout_ms
+            )
+            logger.info("Adgangskode valgt og verificeret: %s", matches[0]["label"])
 
         # ----------------------------------------------------
         # STATUS
