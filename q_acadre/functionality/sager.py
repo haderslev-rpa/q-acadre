@@ -3254,3 +3254,1091 @@ async def change_case_status(
 # ============================================================
 # SLUT: change_case_status
 # ============================================================
+
+# ============================================================
+# START: get_contact_by_cpr
+# ============================================================
+
+async def get_contact_by_cpr(
+    page: Page,
+    cpr: str,
+    timeout_ms: int = 120_000,
+) -> dict[str, Any]:
+    """
+    Finder en borger i Acadres eksterne kontaktregister.
+
+    Funktionen opretter eller ændrer ingen sager.
+
+    Output:
+        found
+        cpr
+        name
+        contact_type_id
+    """
+
+    import re
+    import logging
+
+    logger = logging.getLogger(__name__)
+
+    if not isinstance(cpr, str):
+        raise TypeError("CPR skal være tekst.")
+
+    normalized_cpr = re.sub(r"[-\s]", "", cpr)
+
+    if not re.fullmatch(r"[0-9]{10}", normalized_cpr):
+        raise ValueError("CPR skal indeholde præcis 10 cifre.")
+
+    if page.is_closed():
+        raise RuntimeError("Acadre-siden er lukket.")
+
+    url = (
+        f"{ACADRE_BASE_URL}"
+        "/Frontend/CM/Contact/GetGridContextData"
+    )
+
+    payload = {
+        "Identifier": "LookupExternalContactPersonWithRole",
+        "PageSize": 10,
+        "PageIndex": 0,
+        "SortingColumns": [
+            {
+                "ColumnKey": "contact-name",
+                "Direction": "asc",
+            }
+        ],
+        "UserAddressProvider": "3,2",
+        "input-external-search-criteria-type": "1",
+        "CriteriaId": normalized_cpr,
+        "EsrText": "",
+        "MunicipalityDropDown": "",
+        "CriteriaText": "",
+        "CriteriaTextBbr": "",
+        "UserName": "",
+        "Password": "",
+        "PasswordUnsafe": "false",
+        "CriteriaType": "1",
+        "CriteriaValue": normalized_cpr,
+        "Municipality": "",
+        "FetchRelations": "false",
+    }
+
+    logger.info("Søger efter borger i Acadre.")
+
+    response = await page.context.request.post(
+        url,
+        data=payload,
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": ACADRE_BASE_URL,
+        },
+        timeout=timeout_ms,
+    )
+
+    try:
+
+        if not response.ok:
+            raise RuntimeError(
+                "CPR-opslag i Acadre fejlede. "
+                f"HTTP-status: {response.status}"
+            )
+
+        result = await response.json()
+
+        items = result.get("Items")
+
+        if not isinstance(items, list):
+            raise RuntimeError(
+                "Acadre returnerede ikke en gyldig kontaktliste."
+            )
+
+        if result.get("FoundItemsMoreThanLimit") is True:
+            raise RuntimeError(
+                "Acadre returnerede et begrænset søgeresultat."
+            )
+
+        matches = [
+            item
+            for item in items
+            if str(item.get("Id")) == normalized_cpr
+            and item.get("Type") == "ContactPerson"
+        ]
+
+        if not matches:
+            logger.info("Borgeren blev ikke fundet i Acadre.")
+
+            return {
+                "found": False,
+                "cpr": normalized_cpr,
+                "name": None,
+                "contact_type_id": None,
+            }
+
+        if len(matches) != 1:
+            raise RuntimeError(
+                "CPR-opslaget gav ikke et entydigt resultat."
+            )
+
+        contact = matches[0]
+
+        values = {
+            value["Key"]: value.get("Value")
+            for value in contact.get("Values", [])
+        }
+
+        contact_name = str(
+            values.get("contact-name-text") or ""
+        ).strip()
+
+        if not contact_name:
+            raise RuntimeError(
+                "Acadre returnerede ikke borgerens navn."
+            )
+
+        logger.info("Borgeren blev fundet entydigt i Acadre.")
+
+        return {
+            "found": True,
+            "cpr": normalized_cpr,
+            "name": contact_name,
+            "contact_type_id": "3",
+        }
+
+    finally:
+        await response.dispose()
+
+
+# ============================================================
+# SLUT: get_contact_by_cpr
+# ============================================================
+
+
+# ============================================================
+# START: create_citizen_case_via_api
+# ============================================================
+
+async def create_citizen_case_via_api(
+    page: Page,
+    cpr: str,
+    case_content: str,
+    case_date: str,
+    subject_code: str,
+    facet_code: str,
+    responsible_employee_id: str | int,
+    responsible_unit_id: str | int,
+    *,
+    public_access_value: str,
+    retention_code: str,
+    access_code: str = "BS",
+    case_status: str = "B",
+    subject_display_text: str = "",
+    facet_display_text: str = "",
+    responsible_employee_text: str = "",
+    responsible_unit_text: str = "",
+    timeout_ms: int = 120_000,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """
+    Opretter en CPR-tilknyttet borgersag i Acadre via API.
+
+    Flow:
+        1. Hent oprettelsesformular.
+        2. Vælg BGSAG og refresh.
+        3. Find borger via CPR.
+        4. Tilknyt borger og refresh.
+        5. Udfyld sagsoplysninger og refresh.
+        6. Kontrollér formularen.
+        7. Gem sagen, hvis dry_run=False.
+
+    Slettekoden overskrives ikke.
+
+    Ved dry_run=True oprettes ingen sag.
+    """
+
+    import json
+    import logging
+
+    from html.parser import HTMLParser
+    from urllib.parse import (
+        parse_qs,
+        urljoin,
+        urlparse,
+        urlencode,
+    )
+
+    logger = logging.getLogger(__name__)
+
+    # ========================================================
+    # ACADRE-FELT-ID'ER
+    # ========================================================
+
+    FIELD_STATUS = "1de21e9e9a06480f845d3aaed2dfa078"
+    FIELD_CASE_TYPE = "821439535b1c400a9ea2d572363257ab"
+
+    FIELD_CONTACT = "3a9573ec37d84076a4524363c8cac940"
+    FIELD_SELECTED_CONTACT = "75af6f6aad204043b653f22cb9d9671d"
+    FIELD_CONTACT_CHANGED = "fcfc8802a31d41f3a4d322a0a8333120"
+
+    FIELD_CONTENT = "ee1cc61d0bdb48459ecb9b371614c256"
+    FIELD_SUBJECT = "8f82f00aa13d4dedba31fcae4d6ced67"
+    FIELD_FACET = "eecf954b9e654d5395c9c5e0c82e3945"
+
+    FIELD_PUBLIC_ACCESS = "f6832745b50f4a82bb1bbfd7be0feab0"
+    FIELD_RETENTION = "00217b9c8bd347c8b76299d453796b9c"
+    FIELD_DELETION = "3e4da631f8f74b709b39933b170f859f"
+
+    FIELD_ACCESS_CODE = "ce09576ed8014c5384dc06cd1b9a04b4"
+
+    FIELD_EMPLOYEE = "2441e634a72144b081e5fc3af2342a7f"
+    FIELD_UNIT = "0eee4063baf3412cb7a10a3890c58bb8"
+    FIELD_DATE = "1e9dce31c21c4d4bb85a627520075fa9"
+
+    create_url = (
+        f"{ACADRE_BASE_URL}"
+        "/Frontend/CM/Case/Create"
+    )
+
+    if page.is_closed():
+        raise RuntimeError("Acadre-siden er lukket.")
+
+    if type(dry_run) is not bool:
+        raise TypeError("dry_run skal være True eller False.")
+
+    if public_access_value not in {"1", "2", "3"}:
+        raise ValueError("Ugyldig aktindsigtsværdi.")
+
+    if retention_code not in {"B", "K", "K5", "K10"}:
+        raise ValueError("Ugyldig kassationskode.")
+
+    # ========================================================
+    # HTML-PARSER
+    # ========================================================
+
+    class AcadreCitizenFormParser(HTMLParser):
+
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+
+            self.in_form = False
+            self.form_action = ""
+            self.fields = []
+
+            self.select_name = None
+            self.select_options = []
+            self.select_multiple = False
+
+            self.textarea_name = None
+            self.textarea_parts = []
+
+        def handle_starttag(self, tag, attrs):
+
+            attributes = dict(attrs)
+
+            if tag == "form":
+
+                action = str(
+                    attributes.get("action") or ""
+                )
+
+                if "/Frontend/CM/Case/Create" in action:
+                    self.in_form = True
+                    self.form_action = action
+
+                return
+
+            if not self.in_form:
+                return
+
+            if "disabled" in attributes:
+                return
+
+            name = attributes.get("name")
+
+            if tag == "input":
+
+                if not name:
+                    return
+
+                field_type = str(
+                    attributes.get("type") or "text"
+                ).lower()
+
+                if field_type in {
+                    "button",
+                    "submit",
+                    "reset",
+                    "file",
+                    "image",
+                }:
+                    return
+
+                if (
+                    field_type in {"checkbox", "radio"}
+                    and "checked" not in attributes
+                ):
+                    return
+
+                default = (
+                    "on"
+                    if field_type in {"checkbox", "radio"}
+                    else ""
+                )
+
+                self.fields.append(
+                    (
+                        name,
+                        attributes.get("value", default) or "",
+                    )
+                )
+
+            elif tag == "select":
+
+                self.select_name = name
+                self.select_options = []
+                self.select_multiple = (
+                    "multiple" in attributes
+                )
+
+            elif tag == "option" and self.select_name:
+
+                self.select_options.append(
+                    (
+                        attributes.get("value", ""),
+                        "selected" in attributes,
+                    )
+                )
+
+            elif tag == "textarea" and name:
+
+                self.textarea_name = name
+                self.textarea_parts = []
+
+        def handle_data(self, data):
+
+            if self.textarea_name:
+                self.textarea_parts.append(data)
+
+        def handle_endtag(self, tag):
+
+            if tag == "select":
+
+                if self.select_name:
+
+                    selected = [
+                        value
+                        for value, is_selected
+                        in self.select_options
+                        if is_selected
+                    ]
+
+                    if (
+                        not selected
+                        and self.select_options
+                        and not self.select_multiple
+                    ):
+                        selected = [
+                            self.select_options[0][0]
+                        ]
+
+                    for value in selected:
+
+                        self.fields.append(
+                            (self.select_name, value)
+                        )
+
+                self.select_name = None
+                self.select_options = []
+                self.select_multiple = False
+
+            elif tag == "textarea":
+
+                if self.textarea_name:
+
+                    self.fields.append(
+                        (
+                            self.textarea_name,
+                            "".join(self.textarea_parts),
+                        )
+                    )
+
+                self.textarea_name = None
+                self.textarea_parts = []
+
+            elif tag == "form":
+                self.in_form = False
+
+    # ========================================================
+    # INTERNE HJÆLPEFUNKTIONER
+    # ========================================================
+
+    def parse_form(html):
+
+        parser = AcadreCitizenFormParser()
+        parser.feed(html)
+        parser.close()
+
+        fields = dict(parser.fields)
+
+        profile_id = fields.get(
+            "entityProfileInstanceId"
+        )
+
+        if not profile_id:
+            raise RuntimeError(
+                "Acadres entityProfileInstanceId mangler."
+            )
+
+        if not parser.form_action:
+            raise RuntimeError(
+                "Acadres Create-formular blev ikke fundet."
+            )
+
+        return parser, fields, profile_id
+
+    def field(profile_id, field_id):
+
+        return f"profile_{profile_id}_field_{field_id}"
+
+    def set_text_field(
+        fields,
+        profile_id,
+        field_id,
+        value,
+    ):
+
+        prefix = (
+            f"{field(profile_id, field_id)}-text-"
+        )
+
+        matches = [
+            name
+            for name in fields
+            if name.startswith(prefix)
+        ]
+
+        if len(matches) != 1:
+            raise RuntimeError(
+                "Kunne ikke identificere tekstfeltet "
+                f"for {field_id}."
+            )
+
+        fields[matches[0]] = str(value)
+
+    def set_field(
+        fields,
+        profile_id,
+        field_id,
+        value,
+    ):
+
+        name = field(profile_id, field_id)
+
+        if name not in fields:
+            raise RuntimeError(
+                f"Acadre-feltet {field_id} mangler."
+            )
+
+        fields[name] = str(value)
+
+    def build_payload(parser, fields):
+
+        # Bevarer rækkefølgen og uændrede dubletfelter.
+        original = dict(parser.fields)
+        payload = []
+
+        for name, value in parser.fields:
+
+            changed = (
+                fields.get(name) != original.get(name)
+            )
+
+            payload.append(
+                (
+                    name,
+                    fields[name] if changed else value,
+                )
+            )
+
+        for name, value in fields.items():
+
+            if name not in original:
+                payload.append((name, value))
+
+        return payload
+
+    def get_post_url(parser):
+
+        post_url = urljoin(
+            create_url,
+            parser.form_action,
+        )
+
+        parsed = urlparse(post_url)
+        expected = urlparse(ACADRE_BASE_URL)
+
+        if (
+            parsed.scheme != expected.scheme
+            or parsed.netloc != expected.netloc
+            or parsed.path != "/Frontend/CM/Case/Create"
+        ):
+            raise RuntimeError(
+                "Create-formularens action er uventet."
+            )
+
+        return post_url
+
+    async def refresh_form(parser, fields):
+
+        fields["refresh"] = "true"
+
+        payload = build_payload(
+            parser,
+            fields,
+        )
+
+        response = await page.context.request.post(
+            get_post_url(parser),
+            data=urlencode(payload),
+            headers={
+                "Content-Type": (
+                    "application/x-www-form-urlencoded"
+                ),
+                "Origin": ACADRE_BASE_URL,
+                "Referer": create_url,
+            },
+            max_redirects=0,
+            timeout=timeout_ms,
+        )
+
+        try:
+
+            if response.status != 200:
+                raise RuntimeError(
+                    "Acadre refresh fejlede. "
+                    f"HTTP-status: {response.status}"
+                )
+
+            return parse_form(
+                await response.text()
+            )
+
+        finally:
+            await response.dispose()
+
+    # ========================================================
+    # TRIN 1: HENT OPRETTELSESFORMULAR
+    # ========================================================
+
+    logger.info("TRIN 1: Henter Acadre Create-formular.")
+
+    response = await page.context.request.get(
+        create_url,
+        timeout=timeout_ms,
+    )
+
+    try:
+
+        if not response.ok:
+            raise RuntimeError(
+                "Create-formularen kunne ikke hentes. "
+                f"HTTP-status: {response.status}"
+            )
+
+        parser, fields, profile_id = parse_form(
+            await response.text()
+        )
+
+    finally:
+        await response.dispose()
+
+    # ========================================================
+    # TRIN 2: VÆLG BGSAG
+    # ========================================================
+
+    logger.info("TRIN 2: Vælger BGSAG - Borgersag.")
+
+    set_field(
+        fields,
+        profile_id,
+        FIELD_CASE_TYPE,
+        "BGSAG",
+    )
+
+    parser, fields, profile_id = await refresh_form(
+        parser,
+        fields,
+    )
+
+    # ========================================================
+    # TRIN 3: FIND BORGER
+    # ========================================================
+
+    logger.info("TRIN 3: Finder borger i Acadre.")
+
+    contact = await get_contact_by_cpr(
+        page=page,
+        cpr=cpr,
+        timeout_ms=timeout_ms,
+    )
+
+    if not contact["found"]:
+
+        return {
+            "success": False,
+            "created": False,
+            "dry_run": dry_run,
+            "cpr_valid": False,
+            "case_id": None,
+            "case_url": None,
+        }
+
+    normalized_cpr = contact["cpr"]
+    contact_name = contact["name"]
+
+    # ========================================================
+    # TRIN 4: TILKNYT SAGSPART
+    # ========================================================
+
+    logger.info("TRIN 4: Tilknytter borger som sagspart.")
+
+    external_contact_id = json.dumps(
+        {
+            "externalId": normalized_cpr,
+            "contactTypeId": "3",
+            "username": "",
+            "password": "",
+            "passwordUnsafe": "false",
+        },
+        ensure_ascii=False,
+    )
+
+    selected_party_id = json.dumps(
+        {
+            "externalId": normalized_cpr,
+            "contactTypeId": "3",
+        },
+        ensure_ascii=False,
+    )
+
+    contact_payload = json.dumps(
+        {
+            "id": external_contact_id,
+            "selectedPartyInfos": [
+                {
+                    "id": selected_party_id,
+                    "name": contact_name,
+                }
+            ],
+            "contactName": contact_name,
+            "contactIdentity": normalized_cpr,
+        },
+        ensure_ascii=False,
+    )
+
+    set_field(
+        fields,
+        profile_id,
+        FIELD_CONTACT,
+        contact_payload,
+    )
+
+    set_text_field(
+        fields,
+        profile_id,
+        FIELD_CONTACT,
+        normalized_cpr,
+    )
+
+    set_field(
+        fields,
+        profile_id,
+        FIELD_CONTACT_CHANGED,
+        "True",
+    )
+
+    parser, fields, profile_id = await refresh_form(
+        parser,
+        fields,
+    )
+
+    # ========================================================
+    # TRIN 5: KONTROLLÉR SAGSPART
+    # ========================================================
+
+    logger.info("TRIN 5: Kontrollerer valgt sagspart.")
+
+    party_field = field(
+        profile_id,
+        FIELD_SELECTED_CONTACT,
+    )
+
+    def verify_party(current_fields, current_profile_id):
+
+        party_value = current_fields.get(
+            field(
+                current_profile_id,
+                FIELD_SELECTED_CONTACT,
+            ),
+            "",
+        )
+
+        if not party_value:
+            raise RuntimeError(
+                "Acadre har ikke bekræftet sagsparten."
+            )
+
+        party = json.loads(party_value)
+        identity = json.loads(party["id"])
+
+        if (
+            identity.get("externalId") != normalized_cpr
+            or identity.get("contactTypeId") != "3"
+        ):
+            raise RuntimeError(
+                "Acadres valgte sagspart matcher ikke CPR."
+            )
+
+    verify_party(fields, profile_id)
+
+    # ========================================================
+    # TRIN 6: UDFYLD SAGSOPLYSNINGER
+    # ========================================================
+
+    logger.info("TRIN 6: Udfylder sagsoplysninger.")
+
+    requested_fields = {
+        FIELD_STATUS: case_status,
+        FIELD_CASE_TYPE: "BGSAG",
+        FIELD_CONTENT: case_content,
+        FIELD_DATE: case_date,
+        FIELD_PUBLIC_ACCESS: public_access_value,
+        FIELD_RETENTION: retention_code,
+        FIELD_ACCESS_CODE: access_code,
+        FIELD_EMPLOYEE: responsible_employee_id,
+        FIELD_UNIT: responsible_unit_id,
+    }
+
+    def fill_case_fields(current_fields, current_profile_id):
+
+        for field_id, value in requested_fields.items():
+
+            set_field(
+                current_fields,
+                current_profile_id,
+                field_id,
+                value,
+            )
+
+        set_field(
+            current_fields,
+            current_profile_id,
+            FIELD_SUBJECT,
+            json.dumps(
+                [
+                    {
+                        "principleId": "KL Koder",
+                        "categoryId": subject_code,
+                    }
+                ]
+            ),
+        )
+
+        set_field(
+            current_fields,
+            current_profile_id,
+            FIELD_FACET,
+            json.dumps(
+                [
+                    {
+                        "principleId": "Facetter",
+                        "categoryId": facet_code,
+                    }
+                ]
+            ),
+        )
+
+        set_text_field(
+            current_fields,
+            current_profile_id,
+            FIELD_SUBJECT,
+            subject_display_text or subject_code,
+        )
+
+        set_text_field(
+            current_fields,
+            current_profile_id,
+            FIELD_FACET,
+            facet_display_text or facet_code,
+        )
+
+        set_text_field(
+            current_fields,
+            current_profile_id,
+            FIELD_EMPLOYEE,
+            responsible_employee_text,
+        )
+
+        set_text_field(
+            current_fields,
+            current_profile_id,
+            FIELD_UNIT,
+            responsible_unit_text,
+        )
+
+        # Bevar Acadres sagspart og automatisk genererede titel.
+        # Overskriv ikke slettekoden.
+
+    fill_case_fields(fields, profile_id)
+
+    # ========================================================
+    # TRIN 7: REFRESH MED SAGSOPLYSNINGER
+    # ========================================================
+
+    logger.info("TRIN 7: Opdaterer borgersagsformular.")
+
+    parser, fields, profile_id = await refresh_form(
+        parser,
+        fields,
+    )
+
+    verify_party(fields, profile_id)
+
+    # ========================================================
+    # TRIN 8: KONTROLLÉR RETURNEREDE VÆRDIER
+    # ========================================================
+
+    logger.info("TRIN 8: Kontrollerer borgersagsformular.")
+
+    mismatches = []
+
+    for field_id, expected_value in requested_fields.items():
+
+        actual_value = fields.get(
+            field(profile_id, field_id)
+        )
+
+        if actual_value != str(expected_value):
+
+            mismatches.append(field_id)
+
+    expected_classifications = {
+        FIELD_SUBJECT: [
+            {
+                "principleId": "KL Koder",
+                "categoryId": subject_code,
+            }
+        ],
+        FIELD_FACET: [
+            {
+                "principleId": "Facetter",
+                "categoryId": facet_code,
+            }
+        ],
+    }
+
+    for field_id, expected_value in (
+        expected_classifications.items()
+    ):
+
+        raw_value = fields.get(
+            field(profile_id, field_id),
+            "[]",
+        )
+
+        if json.loads(raw_value) != expected_value:
+            mismatches.append(field_id)
+
+    deletion_code = fields.get(
+        field(profile_id, FIELD_DELETION),
+        "",
+    )
+
+    if mismatches:
+        raise RuntimeError(
+            "Acadre bevarede ikke alle sagsoplysninger "
+            "efter refresh. Kontrollér felterne: "
+            + ", ".join(mismatches)
+        )
+
+    logger.info(
+        "Borgersagsformularen er kontrolleret."
+    )
+
+    # ========================================================
+    # TRIN 9: DRY RUN
+    # ========================================================
+
+    if dry_run:
+
+        logger.info(
+            "DRY RUN: Borgersagen gemmes ikke."
+        )
+
+        return {
+            "success": True,
+            "created": False,
+            "dry_run": True,
+            "cpr_valid": True,
+            "case_id": None,
+            "case_url": None,
+            "case_type": "BGSAG",
+            "subject_code": subject_code,
+            "facet_code": facet_code,
+            "access_code": access_code,
+            "retention_code": retention_code,
+            "deletion_code": deletion_code,
+            "public_access_value": public_access_value,
+        }
+
+    # ========================================================
+    # TRIN 10: GEM BORGERSAG
+    # ========================================================
+
+    logger.info("TRIN 10: Gemmer borgersagen i Acadre.")
+
+    fields["refresh"] = "false"
+
+    post_url = get_post_url(parser)
+
+    response = await page.context.request.post(
+        post_url,
+        data=urlencode(
+            build_payload(parser, fields)
+        ),
+        headers={
+            "Content-Type": (
+                "application/x-www-form-urlencoded"
+            ),
+            "Origin": ACADRE_BASE_URL,
+            "Referer": create_url,
+        },
+        max_redirects=0,
+        timeout=timeout_ms,
+    )
+
+    try:
+
+        if response.status not in {301, 302, 303}:
+            raise RuntimeError(
+                "Acadre returnerede ikke det forventede "
+                "redirect efter Gem. "
+                f"HTTP-status: {response.status}"
+            )
+
+        location = response.headers.get("location")
+
+        if not location:
+            raise RuntimeError(
+                "Acadre returnerede ingen Location-header."
+            )
+
+        redirect_url = urljoin(post_url, location)
+
+    finally:
+        await response.dispose()
+
+    # ========================================================
+    # TRIN 11: FIND CASE ID VIA REDIRECTS
+    # ========================================================
+
+    case_id = None
+    case_url = None
+
+    for _ in range(10):
+
+        parsed_url = urlparse(redirect_url)
+
+        if (
+            parsed_url.netloc
+            != urlparse(ACADRE_BASE_URL).netloc
+            or parsed_url.scheme
+            != urlparse(ACADRE_BASE_URL).scheme
+        ):
+            raise RuntimeError(
+                "Acadre returnerede et uventet domæne."
+            )
+
+        response = await page.context.request.get(
+            redirect_url,
+            max_redirects=0,
+            timeout=timeout_ms,
+        )
+
+        try:
+
+            if response.status in {301, 302, 303}:
+
+                location = response.headers.get(
+                    "location"
+                )
+
+                if not location:
+                    raise RuntimeError(
+                        "Redirect mangler Location-header."
+                    )
+
+                redirect_url = urljoin(
+                    redirect_url,
+                    location,
+                )
+
+                continue
+
+            if not response.ok:
+                raise RuntimeError(
+                    "Acadres kvitteringsside kunne "
+                    "ikke hentes."
+                )
+
+            query = parse_qs(parsed_url.query)
+
+            case_ids = query.get("caseId", [])
+
+            if (
+                parsed_url.path.endswith("/Case/Details")
+                and len(case_ids) == 1
+                and case_ids[0].isdigit()
+            ):
+
+                case_id = case_ids[0]
+                case_url = redirect_url
+                break
+
+            raise RuntimeError(
+                "Acadre returnerede ikke den forventede "
+                "sagsdetaljeside efter Gem."
+            )
+
+        finally:
+            await response.dispose()
+
+    if not case_id:
+        raise RuntimeError(
+            "Borgersagen kan være oprettet, men caseId "
+            "kunne ikke bekræftes. Kontrollér sagen "
+            "manuelt inden genkørsel."
+        )
+
+    logger.info(
+        "Acadre returnerede caseId: %s.",
+        case_id,
+    )
+
+    return {
+        "success": True,
+        "created": True,
+        "dry_run": False,
+        "cpr_valid": True,
+        "case_id": case_id,
+        "case_url": case_url,
+        "case_type": "BGSAG",
+        "retention_code": retention_code,
+        "deletion_code": deletion_code,
+    }
+
+
+# ============================================================
+# SLUT: create_citizen_case_via_api
+# ============================================================
