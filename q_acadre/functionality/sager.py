@@ -2975,3 +2975,282 @@ async def search_department(
 # ============================================================
 # SLUT: search_department
 # ============================================================
+
+# ============================================================
+# START: change_case_status
+# ============================================================
+
+async def change_case_status(
+    page: Page,
+    case_id: str | int,
+    status: str,
+    timeout_ms: int = 120_000,
+) -> dict[str, Any]:
+    """Ændrer sagsstatus via Acadres Edit- og batch-API."""
+    import asyncio
+    import logging
+    import time
+    from html.parser import HTMLParser
+    from urllib.parse import parse_qs, urljoin, urlparse, urlencode
+
+    logger = logging.getLogger(__name__)
+    status_values = {
+        "A": "A - Afsluttet",
+        "B": "B - Under behandling",
+        "P": "P - Passiv",
+        "S": "S - Periodeskiftet",
+    }
+    normalized_case_id = str(case_id).strip()
+    normalized_status = str(status).strip().upper()
+    if not normalized_case_id.isdigit():
+        raise ValueError("case_id skal være numerisk.")
+    if normalized_status not in status_values:
+        raise ValueError("status skal være A, B, P eller S.")
+    if timeout_ms <= 0:
+        raise ValueError("timeout_ms skal være større end 0.")
+    if page.is_closed():
+        raise RuntimeError("Acadre-siden er lukket.")
+
+    edit_url = (
+        f"{ACADRE_BASE_URL}/Frontend/CM/Case/Edit"
+        f"?caseId={normalized_case_id}"
+    )
+    case_url = (
+        f"{ACADRE_BASE_URL}/Frontend/CM/Case/Details"
+        f"?caseId={normalized_case_id}"
+    )
+    status_api_url = (
+        f"{ACADRE_BASE_URL}/Frontend/CM/Case/GetChangeCaseStatus"
+    )
+
+    class AcadreEditFormParser(HTMLParser):
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+            self.in_edit_form = False
+            self.form_action = ""
+            self.fields = []
+            self.select_name = None
+            self.select_options = []
+            self.select_multiple = False
+            self.textarea_name = None
+            self.textarea_parts = []
+
+        def handle_starttag(self, tag, attrs):
+            attributes = dict(attrs)
+            tag = tag.lower()
+            if tag == "form":
+                action = str(attributes.get("action") or "")
+                if "/Frontend/CM/Case/Edit" in action:
+                    self.in_edit_form = True
+                    self.form_action = action
+                return
+            if not self.in_edit_form or "disabled" in attributes:
+                return
+            name = attributes.get("name")
+            if tag == "input":
+                if not name:
+                    return
+                field_type = str(attributes.get("type") or "text").lower()
+                if field_type in {"submit", "button", "reset", "image", "file"}:
+                    return
+                if field_type in {"checkbox", "radio"} and "checked" not in attributes:
+                    return
+                default_value = "on" if field_type in {"checkbox", "radio"} else ""
+                self.fields.append((name, attributes.get("value", default_value) or ""))
+            elif tag == "select":
+                self.select_name = name
+                self.select_options = []
+                self.select_multiple = "multiple" in attributes
+            elif tag == "option" and self.select_name:
+                if "value" not in attributes:
+                    raise RuntimeError("Dropdown indeholder en option uden eksplicit value.")
+                self.select_options.append((attributes.get("value") or "", "selected" in attributes))
+            elif tag == "textarea" and name:
+                self.textarea_name = name
+                self.textarea_parts = []
+
+        def handle_data(self, data):
+            if self.textarea_name:
+                self.textarea_parts.append(data)
+
+        def handle_endtag(self, tag):
+            tag = tag.lower()
+            if tag == "select":
+                if self.select_name:
+                    selected = [value for value, is_selected in self.select_options if is_selected]
+                    if not selected and self.select_options and not self.select_multiple:
+                        selected = [self.select_options[0][0]]
+                    for value in selected:
+                        self.fields.append((self.select_name, value))
+                self.select_name = None
+                self.select_options = []
+                self.select_multiple = False
+            elif tag == "textarea":
+                if self.textarea_name:
+                    self.fields.append((self.textarea_name, "".join(self.textarea_parts)))
+                self.textarea_name = None
+                self.textarea_parts = []
+            elif tag == "form":
+                self.in_edit_form = False
+
+    # TRIN 1: Hent eksisterende redigeringsformular.
+    logger.info("Henter Acadre-redigeringsformular for caseId=%s.", normalized_case_id)
+    response = await page.context.request.get(
+        edit_url,
+        headers={"Accept": "text/html,application/xhtml+xml", "Referer": case_url},
+        timeout=timeout_ms,
+    )
+    if not response.ok:
+        raise RuntimeError(f"Kunne ikke hente Acadre-redigeringsformular. HTTP-status: {response.status}")
+    parser = AcadreEditFormParser()
+    parser.feed(await response.text())
+    parser.close()
+    if not parser.form_action or not parser.fields:
+        raise RuntimeError("Kunne ikke finde Acadres Edit-formular.")
+    form_data = dict(parser.fields)
+    profile_id = form_data.get("entityProfileInstanceId", "").strip()
+    if not profile_id:
+        raise RuntimeError("entityProfileInstanceId blev ikke fundet.")
+    status_field = f"profile_{profile_id}_field_1de21e9e9a06480f845d3aaed2dfa078"
+    if status_field not in form_data:
+        raise RuntimeError("Acadres sagsstatusfelt blev ikke fundet.")
+    old_status = form_data[status_field]
+
+    # TRIN 2: Undlad ændring, hvis status allerede er korrekt.
+    if old_status == normalized_status:
+        logger.info("Sagen har allerede den ønskede status: %s.", normalized_status)
+        return {
+            "case_id": normalized_case_id,
+            "old_status": old_status,
+            "status": normalized_status,
+            "status_display_name": status_values[normalized_status],
+            "case_url": case_url,
+            "batch_id": None,
+            "success": True,
+            "already_correct": True,
+        }
+    logger.info("Ændrer Acadre-sagsstatus fra %s til %s.", old_status, normalized_status)
+
+    # TRIN 3: Overskriv kun status og refresh.
+    form_payload = [
+        (name, normalized_status if name == status_field else "false" if name == "refresh" else value)
+        for name, value in parser.fields
+    ]
+    post_url = urljoin(edit_url, parser.form_action)
+    if urlparse(post_url).netloc != urlparse(ACADRE_BASE_URL).netloc:
+        raise RuntimeError("Edit-formularens action peger på et andet domæne.")
+
+    # TRIN 4: Gem ændringen.
+    response = await page.context.request.post(
+        post_url,
+        data=urlencode(form_payload),
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Origin": ACADRE_BASE_URL,
+            "Referer": edit_url,
+        },
+        max_redirects=0,
+        timeout=timeout_ms,
+    )
+    logger.info("HTTP-status fra Edit POST: %s.", response.status)
+    if response.status not in {301, 302, 303}:
+        raise RuntimeError(f"Acadre returnerede ikke det forventede redirect. HTTP-status: {response.status}")
+    location = response.headers.get("location")
+    if not location:
+        raise RuntimeError("Acadre returnerede ingen Location-header.")
+
+    # TRIN 5: Følg redirects og find batchId.
+    redirect_url = urljoin(post_url, location)
+    batch_id = None
+    for _ in range(10):
+        parsed_url = urlparse(redirect_url)
+        if parsed_url.netloc != urlparse(ACADRE_BASE_URL).netloc:
+            raise RuntimeError("Acadre returnerede et redirect til et andet domæne.")
+        query = parse_qs(parsed_url.query)
+        response = await page.context.request.get(redirect_url, max_redirects=0, timeout=timeout_ms)
+        if response.status in {301, 302, 303}:
+            location = response.headers.get("location")
+            if not location:
+                raise RuntimeError("Redirect mangler Location-header.")
+            redirect_url = urljoin(redirect_url, location)
+            continue
+        if not response.ok:
+            raise RuntimeError(f"Redirect fejlede: {response.status}")
+        if "batchId" in query and "/Case/ChangeCaseStatus" in parsed_url.path:
+            batch_id = query["batchId"][0]
+            break
+        if "/Case/Details" in parsed_url.path:
+            break
+        raise RuntimeError(f"Acadre returnerede en uventet side efter Gem. URL: {redirect_url}")
+    logger.info("Acadre batchId: %s.", batch_id)
+
+    # TRIN 6: Afvent batchoperation.
+    if batch_id:
+        deadline = time.monotonic() + timeout_ms / 1000
+        while time.monotonic() < deadline:
+            remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+            response = await page.context.request.post(
+                status_api_url,
+                headers={
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                    "X-Requested-With": "XMLHttpRequest",
+                    "Origin": ACADRE_BASE_URL,
+                    "Referer": redirect_url,
+                },
+                data={"batchId": batch_id},
+                timeout=remaining_ms,
+            )
+            if not response.ok:
+                raise RuntimeError(f"GetChangeCaseStatus fejlede. HTTP-status: {response.status}")
+            result = await response.json()
+            if result.get("Success") is not True:
+                raise RuntimeError(f"Acadre returnerede fejl: {result}")
+            result_object = result.get("ResultObject")
+            if not isinstance(result_object, dict):
+                raise RuntimeError("Acadre returnerede intet ResultObject.")
+            items = result_object.get("Items") or []
+            case_items = [item for item in items if str(item.get("Id")) == normalized_case_id and not item.get("IsChild")]
+            for item in case_items:
+                if item.get("IsFailed") or item.get("IsCanceled"):
+                    raise RuntimeError(f"Acadre-stat uden succes. Resultat: {item}")
+            if result_object.get("IsCompleted") is True:
+                if len(case_items) != 1:
+                    raise RuntimeError("Kunne ikke identificere sagen entydigt i batchresultatet.")
+                if case_items[0].get("IsSuccess") is not True:
+                    raise RuntimeError("Batchoperationen blev afsluttet uden bekræftet statusskift.")
+                logger.info("Acadres batchoperation er gennemført.")
+                break
+            logger.info("Acadre arbejder fortsat på statusskiftet.")
+            await asyncio.sleep(1)
+        else:
+            raise TimeoutError(f"Acadre-statsskiftet blev ikke færdigt inden timeout. BatchId: {batch_id}")
+
+    # TRIN 7: Verificér sagens faktiske status.
+    response = await page.context.request.get(edit_url, timeout=timeout_ms)
+    if not response.ok:
+        raise RuntimeError("Kunne ikke verificere sagens status.")
+    verification_parser = AcadreEditFormParser()
+    verification_parser.feed(await response.text())
+    verification_parser.close()
+    verification_data = dict(verification_parser.fields)
+    verification_profile_id = verification_data.get("entityProfileInstanceId", "")
+    verification_status_field = f"profile_{verification_profile_id}_field_1de21e9e9a06480f845d3aaed2dfa078"
+    actual_status = verification_data.get(verification_status_field)
+    if actual_status != normalized_status:
+        raise RuntimeError(f"Sagens status kunne ikke verificeres. Forventet: {normalized_status}. Modtaget: {actual_status}.")
+    logger.info("Sagsstatus ændret og verificeret. caseId=%s, status=%s.", normalized_case_id, normalized_status)
+    return {
+        "case_id": normalized_case_id,
+        "old_status": old_status,
+        "status": normalized_status,
+        "status_display_name": status_values[normalized_status],
+        "case_url": case_url,
+        "batch_id": batch_id,
+        "success": True,
+        "already_correct": False,
+    }
+
+# ============================================================
+# SLUT: change_case_status
+# ============================================================
