@@ -5,8 +5,7 @@ from urllib.parse import quote
 
 from playwright.async_api import APIResponse, Page
 
-
-ACADRE_BASE_URL = "https://udcdokwebfront.intern.udcit.dk"
+ACADRE_BASE_URL = "https://esdhwebfront.intern.udcit.dk"
 
 ACADRE_CASE_URL = (
     f"{ACADRE_BASE_URL}/Frontend/CM/Case"
@@ -2130,7 +2129,7 @@ async def create_case_via_api(
         {
             "case_id": "762665",
             "case_url": (
-                "https://udcdokwebfront.intern.udcit.dk"
+                "https://esdhwebfront.intern.udcit.dk"
                 "/Frontend/CM/Case/Details?caseId=762665"
             ),
             "entity_profile_instance_id": (

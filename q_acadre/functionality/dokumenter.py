@@ -12,7 +12,7 @@ from q_acadre.selectors import DocumentSelectors
 
 logger = logging.getLogger(__name__)
 
-ACADRE_BASE_URL = "https://udcdokwebfront.intern.udcit.dk"
+ACADRE_BASE_URL = "https://esdhwebfront.intern.udcit.dk"
 ACADRE_CREATE_MAIN_DOCUMENT_URL = (
     f"{ACADRE_BASE_URL}/Frontend/CM/MainDocument/Create"
 )

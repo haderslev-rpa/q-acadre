@@ -3,10 +3,10 @@ import asyncio
 from playwright.async_api import Page
 
 
-ACADRE_BASE_URL = "https://udcdokwebfront.intern.udcit.dk"
+ACADRE_BASE_URL = "https://esdhwebfront.intern.udcit.dk"
 
 ACADRE_URL = (
-    "https://udcdokwebfront.intern.udcit.dk/Frontend/CM/"
+    "https://esdhwebfront.intern.udcit.dk/Frontend/CM"
 )
 
 ACADRE_COOKIE_NAME = ".acadre_st"
