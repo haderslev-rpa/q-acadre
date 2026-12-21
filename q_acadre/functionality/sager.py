@@ -3675,6 +3675,79 @@ async def change_case_status(
 
                 break
 
+            # ====================================================
+            # START: DIAGNOSTIK AF SHOWPOSTCOMMITACTION
+            # ====================================================
+
+            if "/Case/ShowPostCommitAction" in parsed_url.path:
+
+                import re
+
+                response_html = await response.text()
+
+                logger.warning(
+                    "========== START SHOWPOSTCOMMITACTION =========="
+                )
+
+                logger.warning(
+                    "HTTP-status: %s",
+                    response.status,
+                )
+
+                logger.warning(
+                    "Content-Type: %s",
+                    response.headers.get("content-type"),
+                )
+
+                logger.warning(
+                    "Location-header: %s",
+                    response.headers.get("location"),
+                )
+
+                logger.warning(
+                    "CommitResultId: %s",
+                    query.get("commitResultId"),
+                )
+
+                logger.warning(
+                    "HTML-længde: %s tegn",
+                    len(response_html),
+                )
+
+                logger.warning(
+                    "Indeholder ChangeCaseStatus: %s",
+                    "ChangeCaseStatus" in response_html,
+                )
+
+                logger.warning(
+                    "Indeholder batchId: %s",
+                    "batchId" in response_html,
+                )
+
+                logger.warning(
+                    "Indeholder JavaScript-navigation: %s",
+                    bool(
+                        re.search(
+                            r"window\.location|location\.href|location\.replace",
+                            response_html,
+                            flags=re.IGNORECASE,
+                        )
+                    ),
+                )
+
+                logger.warning(
+                    "Indeholder valideringsfejl: %s",
+                    "validation-summary-errors" in response_html,
+                )
+
+                logger.warning(
+                    "========== SLUT SHOWPOSTCOMMITACTION =========="
+                )
+
+            # ====================================================
+            # SLUT: DIAGNOSTIK AF SHOWPOSTCOMMITACTION
+            # ====================================================
+
             raise RuntimeError(
                 "Acadre returnerede en uventet side "
                 f"efter Gem. URL: {redirect_url}"
@@ -3694,6 +3767,10 @@ async def change_case_status(
         "Acadre batchId: %s.",
         batch_id,
     )
+
+    # ========================================================
+    # SLUT: TRIN 6
+    # ========================================================
 
     # ========================================================
     # TRIN 7: AFVENT BATCHOPERATION
