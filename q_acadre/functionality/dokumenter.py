@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 from pathlib import Path
@@ -11,7 +12,7 @@ from q_acadre.selectors import DocumentSelectors
 
 logger = logging.getLogger(__name__)
 
-ACADRE_BASE_URL = "https://udcdokwebfront.intern.udcit.dk"
+ACADRE_BASE_URL = "https://esdhwebfront.intern.udcit.dk"
 ACADRE_CREATE_MAIN_DOCUMENT_URL = (
     f"{ACADRE_BASE_URL}/Frontend/CM/MainDocument/Create"
 )
@@ -136,9 +137,6 @@ async def _select_import_file_mode(
     )
 
     if not await import_radio.is_checked():
-        logger.info(
-            "Vælger Acadre-radioknappen 'Importer fil'."
-        )
         await import_radio.check()
 
     await expect(
@@ -160,9 +158,6 @@ async def _select_import_file_mode(
             timeout=timeout_ms,
         )
 
-    logger.info(
-        "Acadre er sat til 'Importer fil'."
-    )
 
 
 # ============================================================
@@ -233,10 +228,6 @@ async def _wait_for_visible_uploaded_file(
             f"Synlige small-elementer: {visible_small_texts}"
         ) from error
 
-    logger.info(
-        "Acadre viser den importerede fil '%s'.",
-        normalized_file_name,
-    )
 
 
 # ============================================================
@@ -372,6 +363,8 @@ async def upload_document_to_case(
     document_date: str,
     journal_date: str,
     timeout_ms: int = 120_000,
+    access_code: str | None = None,
+    bekraeft_foer_oprettelse: bool = False,
 ) -> dict[str, Any]:
     """
     Åbner Opret dokument, vælger "Importer fil", udfylder
@@ -530,7 +523,7 @@ async def upload_document_to_case(
         )
 
         logger.info(
-            "Filen '%s' er valgt til import.",
+            "Filen '%s' er vedhæftet",
             resolved_file_path.name,
         )
 
@@ -693,6 +686,107 @@ async def upload_document_to_case(
         )
 
         # ----------------------------------------------------
+        # ADGANGSKODE (valgfri)
+        # ----------------------------------------------------
+        if access_code is not None:
+            if not isinstance(access_code, str) or not access_code.strip():
+                raise ValueError(
+                    "access_code skal være en ikke-tom tekst eller None."
+                )
+
+            # Udvid Sikkerhed, hvis sektionen er lukket.
+            sikkerhed_knap = page.locator(
+                DocumentSelectors.SECURITY_SECTION_TOGGLE
+            )
+
+            await expect(sikkerhed_knap).to_have_count(
+                1,
+                timeout=timeout_ms,
+            )
+
+            # Udvid Sikkerhed via DOM-klik.
+            if await sikkerhed_knap.get_attribute("aria-expanded") != "true":
+
+                logger.info("Udvider Sikkerhed via DOM-klik.")
+
+                await sikkerhed_knap.evaluate(
+                    "(element) => element.click()"
+                )
+
+            # Kontrollér, at Sikkerhed faktisk er åbnet.
+            await expect(sikkerhed_knap).to_have_attribute(
+                "aria-expanded",
+                "true",
+                timeout=10_000,
+            )
+
+            # Kontrollér, at adgangskodefeltet er synligt.
+            adgangskode_felt = page.locator(
+                DocumentSelectors.ACCESS_CODE
+            )
+
+            await expect(adgangskode_felt).to_be_visible(
+                timeout=10_000,
+            )
+
+            await expect(sikkerhed_knap).to_have_attribute(
+                "aria-expanded",
+                "true",
+                timeout=timeout_ms,
+            )
+
+            # Find adgangskodefeltet i den åbne Sikkerhed-sektion.
+            adgangskode_felt = page.locator(
+                DocumentSelectors.ACCESS_CODE
+            )
+
+            await expect(adgangskode_felt).to_have_count(
+                1,
+                timeout=timeout_ms,
+            )
+
+            await expect(adgangskode_felt).to_be_visible(
+                timeout=timeout_ms,
+            )
+
+            # Kontrollér, at BS - Borgersag er tilgængelig.
+            muligheder = await adgangskode_felt.locator(
+                "option"
+            ).evaluate_all(
+                """elements => elements.map(element => ({
+                    value: element.value,
+                    text: element.textContent.trim()
+                }))"""
+            )
+
+            matches = [
+                mulighed
+                for mulighed in muligheder
+                if (
+                    mulighed["value"] == "BS"
+                    and mulighed["text"] == "BS - Borgersag"
+                )
+            ]
+
+            if len(matches) != 1:
+                raise RuntimeError(
+                    "Adgangskoden 'BS - Borgersag' findes ikke "
+                    "i Acadre. Dokumentet gemmes ikke."
+                )
+
+            await adgangskode_felt.select_option(
+                value="BS"
+            )
+
+            await expect(adgangskode_felt).to_have_value(
+                "BS",
+                timeout=timeout_ms,
+            )
+
+            logger.info(
+                "Adgangskode valgt og verificeret: BS - Borgersag"
+            )
+        # ----------------------------------------------------
         # STATUS
         # ----------------------------------------------------
 
@@ -786,6 +880,23 @@ async def upload_document_to_case(
             ),
             always=True,
         )
+
+        # Valgfrit manuelt stop umiddelbart før Acadre gemmer dokumentet.
+        # Der oprettes intet dokument, medmindre brugeren skriver GEM.
+        if bekraeft_foer_oprettelse:
+            try:
+                svar = await asyncio.to_thread(
+                    input,
+                    "Skriv GEM for at gemme dokumentet i Acadre: ",
+                )
+            except EOFError as error:
+                raise RuntimeError(
+                    "Ingen godkendelse. Dokumentet blev ikke gemt."
+                ) from error
+            if svar.strip() != "GEM":
+                raise RuntimeError(
+                    "Dokumentimporten blev afbrudt. Dokumentet blev ikke gemt."
+                )
 
         try:
             await save_button.click()
@@ -1146,9 +1257,6 @@ async def _clear_existing_caseworker(
             f"Sagsbehandlergruppens HTML:\n{group_html}"
         )
 
-    logger.info(
-        "Eksisterende Acadre-sagsbehandler er fjernet."
-    )
 
 
 # ============================================================
@@ -1215,13 +1323,6 @@ async def _fill_caseworker(
         1,
         maximum_attempts + 1,
     ):
-        logger.info(
-            "Udfylder Acadre-sagsbehandler med '%s' "
-            "(forsøg %s/%s).",
-            normalized_caseworker,
-            attempt_number,
-            maximum_attempts,
-        )
 
         await _clear_existing_caseworker(
             page=page,
@@ -1346,10 +1447,6 @@ async def _fill_caseworker(
         )
 
         if matched:
-            logger.info(
-                "Acadre-sagsbehandleren blev valideret: '%s'.",
-                normalized_caseworker,
-            )
             return
 
         logger.warning(

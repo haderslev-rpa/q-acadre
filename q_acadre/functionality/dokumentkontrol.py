@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 
 ACADRE_BASE_URL = (
-    "https://udcdokwebfront.intern.udcit.dk"
+    "https://esdhwebfront.intern.udcit.dk"
 )
 
 ACADRE_MAIN_DOCUMENT_GRID_URL = (
