@@ -3740,10 +3740,74 @@ async def change_case_status(
                     "validation-summary-errors" in response_html,
                 )
 
+                                # Find alle forekomster af ChangeCaseStatus
+                # og vis den omkringliggende HTML.
+
+                matches = list(
+                    re.finditer(
+                        r"ChangeCaseStatus",
+                        response_html,
+                        flags=re.IGNORECASE,
+                    )
+                )
+
+                logger.warning(
+                    "Antal forekomster af ChangeCaseStatus: %s",
+                    len(matches),
+                )
+
+                for index, match in enumerate(matches, start=1):
+
+                    start = max(0, match.start() - 400)
+
+                    end = min(
+                        len(response_html),
+                        match.end() + 400,
+                    )
+
+                    snippet = response_html[start:end]
+
+                    # Fjern værdier fra HTML-attributter, som
+                    # potentielt kan indeholde følsomme data.
+                    snippet = re.sub(
+                        r'''(?i)(value\s*=\s*)(["']).*?\2''',
+                        r'\1"[REDACTED]"',
+                        snippet,
+                        flags=re.DOTALL,
+                    )
+
+                    logger.warning(
+                        "ChangeCaseStatus forekomst %s:\n%s",
+                        index,
+                        snippet,
+                    )
+
+                # Find formularernes action og method.
+
+                forms = re.findall(
+                    r"<form\b[^>]*>",
+                    response_html,
+                    flags=re.IGNORECASE,
+                )
+
+                logger.warning(
+                    "Antal formularer på siden: %s",
+                    len(forms),
+                )
+
+                for index, form in enumerate(forms, start=1):
+
+                    logger.warning(
+                        "Formular %s: %s",
+                        index,
+                        form,
+                    )
+
                 logger.warning(
                     "========== SLUT SHOWPOSTCOMMITACTION =========="
                 )
 
+                
             # ====================================================
             # SLUT: DIAGNOSTIK AF SHOWPOSTCOMMITACTION
             # ====================================================
