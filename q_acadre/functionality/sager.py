@@ -3676,7 +3676,7 @@ async def change_case_status(
                 break
 
             # ====================================================
-            # START: DIAGNOSTIK AF SHOWPOSTCOMMITACTION
+            # START: DIAGNOSTIK AF EXECUTEPOSTCOMMITACTION
             # ====================================================
 
             if "/Case/ShowPostCommitAction" in parsed_url.path:
@@ -3686,132 +3686,81 @@ async def change_case_status(
                 response_html = await response.text()
 
                 logger.warning(
-                    "========== START SHOWPOSTCOMMITACTION =========="
+                    "========== START EXECUTEPOSTCOMMITACTION =========="
                 )
 
-                logger.warning(
-                    "HTTP-status: %s",
-                    response.status,
-                )
-
-                logger.warning(
-                    "Content-Type: %s",
-                    response.headers.get("content-type"),
-                )
-
-                logger.warning(
-                    "Location-header: %s",
-                    response.headers.get("location"),
-                )
-
-                logger.warning(
-                    "CommitResultId: %s",
-                    query.get("commitResultId"),
-                )
-
-                logger.warning(
-                    "HTML-længde: %s tegn",
-                    len(response_html),
-                )
-
-                logger.warning(
-                    "Indeholder ChangeCaseStatus: %s",
-                    "ChangeCaseStatus" in response_html,
-                )
-
-                logger.warning(
-                    "Indeholder batchId: %s",
-                    "batchId" in response_html,
-                )
-
-                logger.warning(
-                    "Indeholder JavaScript-navigation: %s",
-                    bool(
-                        re.search(
-                            r"window\.location|location\.href|location\.replace",
-                            response_html,
-                            flags=re.IGNORECASE,
-                        )
-                    ),
-                )
-
-                logger.warning(
-                    "Indeholder valideringsfejl: %s",
-                    "validation-summary-errors" in response_html,
-                )
-
-                                # Find alle forekomster af ChangeCaseStatus
-                # og vis den omkringliggende HTML.
-
-                matches = list(
-                    re.finditer(
-                        r"ChangeCaseStatus",
-                        response_html,
-                        flags=re.IGNORECASE,
-                    )
-                )
-
-                logger.warning(
-                    "Antal forekomster af ChangeCaseStatus: %s",
-                    len(matches),
-                )
-
-                for index, match in enumerate(matches, start=1):
-
-                    start = max(0, match.start() - 400)
-
-                    end = min(
-                        len(response_html),
-                        match.end() + 400,
-                    )
-
-                    snippet = response_html[start:end]
-
-                    # Fjern værdier fra HTML-attributter, som
-                    # potentielt kan indeholde følsomme data.
-                    snippet = re.sub(
-                        r'''(?i)(value\s*=\s*)(["']).*?\2''',
-                        r'\1"[REDACTED]"',
-                        snippet,
-                        flags=re.DOTALL,
-                    )
-
-                    logger.warning(
-                        "ChangeCaseStatus forekomst %s:\n%s",
-                        index,
-                        snippet,
-                    )
-
-                # Find formularernes action og method.
-
-                forms = re.findall(
-                    r"<form\b[^>]*>",
+                form_match = re.search(
+                    r'<form\b[^>]*action=["\']'
+                    r'[^"\']*/Case/ExecutePostCommitAction["\']'
+                    r'[^>]*>.*?</form>',
                     response_html,
-                    flags=re.IGNORECASE,
+                    flags=re.IGNORECASE | re.DOTALL,
                 )
 
-                logger.warning(
-                    "Antal formularer på siden: %s",
-                    len(forms),
-                )
+                if form_match:
 
-                for index, form in enumerate(forms, start=1):
+                    form_html = form_match.group(0)
 
                     logger.warning(
-                        "Formular %s: %s",
-                        index,
-                        form,
+                        "ExecutePostCommitAction-formular fundet."
+                    )
+
+                    class PostCommitDiagnosticParser(HTMLParser):
+
+                        def handle_starttag(self, tag, attrs):
+
+                            attributes = dict(attrs)
+
+                            if tag in {
+                                "form",
+                                "input",
+                                "button",
+                                "select",
+                                "option",
+                                "textarea",
+                            }:
+
+                                logger.warning(
+                                    "Element: %s | "
+                                    "name=%r | "
+                                    "type=%r | "
+                                    "id=%r | "
+                                    "action=%r | "
+                                    "method=%r | "
+                                    "har_value=%s | "
+                                    "checked=%s | "
+                                    "selected=%s | "
+                                    "disabled=%s",
+                                    tag,
+                                    attributes.get("name"),
+                                    attributes.get("type"),
+                                    attributes.get("id"),
+                                    attributes.get("action"),
+                                    attributes.get("method"),
+                                    "value" in attributes,
+                                    "checked" in attributes,
+                                    "selected" in attributes,
+                                    "disabled" in attributes,
+                                )
+
+                    diagnostic_parser = PostCommitDiagnosticParser()
+                    diagnostic_parser.feed(form_html)
+                    diagnostic_parser.close()
+
+                else:
+
+                    logger.warning(
+                        "ExecutePostCommitAction-formular blev ikke fundet."
                     )
 
                 logger.warning(
-                    "========== SLUT SHOWPOSTCOMMITACTION =========="
+                    "========== SLUT EXECUTEPOSTCOMMITACTION =========="
                 )
 
-                
             # ====================================================
-            # SLUT: DIAGNOSTIK AF SHOWPOSTCOMMITACTION
+            # SLUT: DIAGNOSTIK AF EXECUTEPOSTCOMMITACTION
             # ====================================================
-
+            
             raise RuntimeError(
                 "Acadre returnerede en uventet side "
                 f"efter Gem. URL: {redirect_url}"
