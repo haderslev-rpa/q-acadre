@@ -3746,7 +3746,75 @@ async def change_case_status(
                     diagnostic_parser = PostCommitDiagnosticParser()
                     diagnostic_parser.feed(form_html)
                     diagnostic_parser.close()
+                                        # ------------------------------------------------
+                    # Find JavaScript til bekræftelsesknapperne.
+                    # ------------------------------------------------
 
+                    matches = list(
+                        re.finditer(
+                            r"btn-yes|btn-no|UserAnswer",
+                            response_html,
+                            flags=re.IGNORECASE,
+                        )
+                    )
+
+                    for index, match in enumerate(
+                        matches,
+                        start=1,
+                    ):
+
+                        start = max(
+                            0,
+                            match.start() - 300,
+                        )
+
+                        end = min(
+                            len(response_html),
+                            match.end() + 300,
+                        )
+
+                        snippet = response_html[start:end]
+
+                        snippet = re.sub(
+                            r'''(?i)(value\s*=\s*)(["']).*?\2''',
+                            r'\1"[REDACTED]"',
+                            snippet,
+                            flags=re.DOTALL,
+                        )
+
+                        logger.warning(
+                            "Bekræftelseslogik %s:\n%s",
+                            index,
+                            snippet,
+                        )
+
+                    # ------------------------------------------------
+                    # Find formularens synlige bekræftelsestekst.
+                    # ------------------------------------------------
+
+                    class ConfirmationTextParser(HTMLParser):
+
+                        def __init__(self):
+                            super().__init__(
+                                convert_charrefs=True
+                            )
+                            self.parts = []
+
+                        def handle_data(self, data):
+                            text = data.strip()
+
+                            if text:
+                                self.parts.append(text)
+
+                    text_parser = ConfirmationTextParser()
+                    text_parser.feed(form_html)
+                    text_parser.close()
+
+                    logger.warning(
+                        "Bekræftelsestekst: %s",
+                        " ".join(text_parser.parts),
+                    )
+                    
                 else:
 
                     logger.warning(
