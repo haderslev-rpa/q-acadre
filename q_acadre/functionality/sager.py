@@ -3599,12 +3599,117 @@ async def change_case_status(
     # TRIN 6: FØLG REDIRECTS OG FIND BATCHID
     # ========================================================
 
+    class AcadrePostCommitFormParser(HTMLParser):
+        """
+        Aflæser bekræftelsesformularen fra ShowPostCommitAction
+        samt sidens bekræftelsestekst.
+        """
+
+        def __init__(self):
+            super().__init__(convert_charrefs=True)
+
+            self.in_form = False
+            self.form_action = ""
+            self.form_method = ""
+            self.form_count = 0
+            self.fields = []
+            self.has_yes_button = False
+            self.text_parts = []
+            self.ignored_tag = None
+
+        def handle_starttag(self, tag, attrs):
+
+            tag = tag.lower()
+            attributes = dict(attrs)
+
+            if tag in {"script", "style", "template"}:
+                self.ignored_tag = tag
+                return
+
+            if self.ignored_tag:
+                return
+
+            if tag == "form":
+
+                action = str(
+                    attributes.get("action") or ""
+                )
+
+                if (
+                    urlparse(action).path
+                    == "/Frontend/CM/Case/ExecutePostCommitAction"
+                ):
+
+                    self.in_form = True
+                    self.form_count += 1
+                    self.form_action = action
+
+                    self.form_method = str(
+                        attributes.get("method") or ""
+                    ).lower()
+
+                return
+
+            if not self.in_form:
+                return
+
+            if "disabled" in attributes:
+                return
+
+            if tag == "input":
+
+                name = attributes.get("name")
+
+                field_type = str(
+                    attributes.get("type") or ""
+                ).lower()
+
+                if name and field_type == "hidden":
+
+                    self.fields.append(
+                        (
+                            name,
+                            attributes.get("value") or "",
+                        )
+                    )
+
+            elif tag == "button":
+
+                if attributes.get("id") == "btn-yes":
+
+                    self.has_yes_button = True
+
+        def handle_data(self, data):
+
+            if not self.ignored_tag:
+
+                text = data.strip()
+
+                if text:
+                    self.text_parts.append(text)
+
+        def handle_endtag(self, tag):
+
+            tag = tag.lower()
+
+            if tag == self.ignored_tag:
+
+                self.ignored_tag = None
+                return
+
+            if tag == "form":
+
+                self.in_form = False
+
+
     redirect_url = urljoin(
         post_url,
         location,
     )
 
     batch_id = None
+
+    confirmation_sent = False
 
     for _ in range(10):
 
@@ -3636,6 +3741,10 @@ async def change_case_status(
 
         try:
 
+            # ------------------------------------------------
+            # Håndter almindelige HTTP-redirects.
+            # ------------------------------------------------
+
             if response.status in {301, 302, 303}:
 
                 location = response.headers.get(
@@ -3661,6 +3770,10 @@ async def change_case_status(
                     f"Redirect fejlede: {response.status}"
                 )
 
+            # ------------------------------------------------
+            # Almindelig batchoperation.
+            # ------------------------------------------------
+
             if (
                 "batchId" in query
                 and "/Case/ChangeCaseStatus"
@@ -3671,164 +3784,278 @@ async def change_case_status(
 
                 break
 
+            # ------------------------------------------------
+            # Acadre har returneret sagens detaljeside.
+            # ------------------------------------------------
+
             if "/Case/Details" in parsed_url.path:
 
                 break
 
-            # ====================================================
-            # START: DIAGNOSTIK AF EXECUTEPOSTCOMMITACTION
-            # ====================================================
+            # ------------------------------------------------
+            # Bekræftelse ved afslutning af sag med
+            # ulåste dokumenter eller bilag.
+            # ------------------------------------------------
 
             if "/Case/ShowPostCommitAction" in parsed_url.path:
 
-                import re
+                if normalized_status != "A":
+
+                    raise RuntimeError(
+                        "Acadre kræver en uventet bekræftelse "
+                        "ved ændring af sagsstatus."
+                    )
+
+                if confirmation_sent:
+
+                    raise RuntimeError(
+                        "Acadre kræver endnu en bekræftelse "
+                        "efter afslutning af sagen."
+                    )
 
                 response_html = await response.text()
 
-                logger.warning(
-                    "========== START EXECUTEPOSTCOMMITACTION =========="
+                confirmation_parser = (
+                    AcadrePostCommitFormParser()
                 )
 
-                form_match = re.search(
-                    r'<form\b[^>]*action=["\']'
-                    r'[^"\']*/Case/ExecutePostCommitAction["\']'
-                    r'[^>]*>.*?</form>',
-                    response_html,
-                    flags=re.IGNORECASE | re.DOTALL,
+                confirmation_parser.feed(
+                    response_html
                 )
 
-                if form_match:
+                confirmation_parser.close()
 
-                    form_html = form_match.group(0)
+                # --------------------------------------------
+                # Kontrollér den konkrete bekræftelsesformular.
+                # --------------------------------------------
 
-                    logger.warning(
-                        "ExecutePostCommitAction-formular fundet."
+                if (
+                    confirmation_parser.form_count != 1
+                    or not confirmation_parser.form_action
+                    or confirmation_parser.form_method != "post"
+                    or not confirmation_parser.has_yes_button
+                ):
+
+                    raise RuntimeError(
+                        "Kunne ikke finde den forventede "
+                        "bekræftelsesformular i Acadre."
                     )
 
-                    class PostCommitDiagnosticParser(HTMLParser):
+                # --------------------------------------------
+                # Kontrollér bekræftelsens betydning.
+                # --------------------------------------------
 
-                        def handle_starttag(self, tag, attrs):
+                confirmation_text = " ".join(
+                    " ".join(
+                        confirmation_parser.text_parts
+                    ).split()
+                ).casefold()
 
-                            attributes = dict(attrs)
+                expected_texts = (
+                    "Disse dokumenter er ulåste "
+                    "og/eller har ulåste bilag tilknyttet.",
 
-                            if tag in {
-                                "form",
-                                "input",
-                                "button",
-                                "select",
-                                "option",
-                                "textarea",
-                            }:
+                    "Hvis du fortsætter, "
+                    "låses dokumenter og bilag.",
 
-                                logger.warning(
-                                    "Element: %s | "
-                                    "name=%r | "
-                                    "type=%r | "
-                                    "id=%r | "
-                                    "action=%r | "
-                                    "method=%r | "
-                                    "har_value=%s | "
-                                    "checked=%s | "
-                                    "selected=%s | "
-                                    "disabled=%s",
-                                    tag,
-                                    attributes.get("name"),
-                                    attributes.get("type"),
-                                    attributes.get("id"),
-                                    attributes.get("action"),
-                                    attributes.get("method"),
-                                    "value" in attributes,
-                                    "checked" in attributes,
-                                    "selected" in attributes,
-                                    "disabled" in attributes,
-                                )
-
-                    diagnostic_parser = PostCommitDiagnosticParser()
-                    diagnostic_parser.feed(form_html)
-                    diagnostic_parser.close()
-                                        # ------------------------------------------------
-                    # Find JavaScript til bekræftelsesknapperne.
-                    # ------------------------------------------------
-
-                    matches = list(
-                        re.finditer(
-                            r"btn-yes|btn-no|UserAnswer",
-                            response_html,
-                            flags=re.IGNORECASE,
-                        )
-                    )
-
-                    for index, match in enumerate(
-                        matches,
-                        start=1,
-                    ):
-
-                        start = max(
-                            0,
-                            match.start() - 300,
-                        )
-
-                        end = min(
-                            len(response_html),
-                            match.end() + 300,
-                        )
-
-                        snippet = response_html[start:end]
-
-                        snippet = re.sub(
-                            r'''(?i)(value\s*=\s*)(["']).*?\2''',
-                            r'\1"[REDACTED]"',
-                            snippet,
-                            flags=re.DOTALL,
-                        )
-
-                        logger.warning(
-                            "Bekræftelseslogik %s:\n%s",
-                            index,
-                            snippet,
-                        )
-
-                    # ------------------------------------------------
-                    # Find formularens synlige bekræftelsestekst.
-                    # ------------------------------------------------
-
-                    class ConfirmationTextParser(HTMLParser):
-
-                        def __init__(self):
-                            super().__init__(
-                                convert_charrefs=True
-                            )
-                            self.parts = []
-
-                        def handle_data(self, data):
-                            text = data.strip()
-
-                            if text:
-                                self.parts.append(text)
-
-                    text_parser = ConfirmationTextParser()
-                    text_parser.feed(form_html)
-                    text_parser.close()
-
-                    logger.warning(
-                        "Bekræftelsestekst: %s",
-                        " ".join(text_parser.parts),
-                    )
-                    
-                else:
-
-                    logger.warning(
-                        "ExecutePostCommitAction-formular blev ikke fundet."
-                    )
-
-                logger.warning(
-                    "========== SLUT EXECUTEPOSTCOMMITACTION =========="
+                    "Ønsker du stadig at afslutte sagen?",
                 )
 
-            # ====================================================
-            # SLUT: DIAGNOSTIK AF EXECUTEPOSTCOMMITACTION
-            # ====================================================
-            
+                if not all(
+                    text.casefold() in confirmation_text
+                    for text in expected_texts
+                ):
+
+                    raise RuntimeError(
+                        "Acadre returnerede et ukendt "
+                        "bekræftelsesspørgsmål. "
+                        "Automatisk bekræftelse er afbrudt."
+                    )
+
+                # --------------------------------------------
+                # Aflæs servergenererede formularfelter.
+                # --------------------------------------------
+
+                confirmation_fields = dict(
+                    confirmation_parser.fields
+                )
+
+                required_fields = {
+                    "CommitResultId",
+                    "PostCommitActionId",
+                    "UserAnswer",
+                }
+
+                if not required_fields.issubset(
+                    confirmation_fields
+                ):
+
+                    raise RuntimeError(
+                        "Bekræftelsesformularen mangler "
+                        "nødvendige felter."
+                    )
+
+                field_names = [
+                    name
+                    for name, value
+                    in confirmation_parser.fields
+                ]
+
+                if any(
+                    field_names.count(name) != 1
+                    for name in required_fields
+                ):
+
+                    raise RuntimeError(
+                        "Bekræftelsesformularen indeholder "
+                        "dublerede obligatoriske felter."
+                    )
+
+                commit_result_id = confirmation_fields[
+                    "CommitResultId"
+                ].strip()
+
+                post_commit_action_id = confirmation_fields[
+                    "PostCommitActionId"
+                ].strip()
+
+                if (
+                    not commit_result_id
+                    or not post_commit_action_id
+                ):
+
+                    raise RuntimeError(
+                        "Bekræftelsesformularen mangler "
+                        "servergenererede ID'er."
+                    )
+
+                if query.get("commitResultId") != [
+                    commit_result_id
+                ]:
+
+                    raise RuntimeError(
+                        "CommitResultId i formularen "
+                        "matcher ikke det aktuelle redirect."
+                    )
+
+                # --------------------------------------------
+                # Dan POST-payload.
+                #
+                # Bevar alle servergenererede hidden fields.
+                # Overskriv udelukkende UserAnswer med Yes.
+                # --------------------------------------------
+
+                confirmation_payload = [
+                    (
+                        name,
+                        "Yes"
+                        if name == "UserAnswer"
+                        else value,
+                    )
+                    for name, value
+                    in confirmation_parser.fields
+                ]
+
+                confirmation_url = urljoin(
+                    redirect_url,
+                    confirmation_parser.form_action,
+                )
+
+                parsed_confirmation_url = urlparse(
+                    confirmation_url
+                )
+
+                if (
+                    parsed_confirmation_url.scheme
+                    != urlparse(ACADRE_BASE_URL).scheme
+
+                    or parsed_confirmation_url.netloc
+                    != urlparse(ACADRE_BASE_URL).netloc
+
+                    or parsed_confirmation_url.path
+                    != "/Frontend/CM/Case/ExecutePostCommitAction"
+                ):
+
+                    raise RuntimeError(
+                        "Bekræftelsesformularen peger "
+                        "på et uventet endpoint."
+                    )
+
+                # --------------------------------------------
+                # Bekræft låsning af dokumenter og bilag
+                # samt afslutning af sagen via API.
+                # --------------------------------------------
+
+                logger.info(
+                    "Bekræfter låsning af dokumenter "
+                    "og bilag ved afslutning af sagen."
+                )
+
+                confirmation_response = (
+                    await page.context.request.post(
+                        confirmation_url,
+                        data=urlencode(
+                            confirmation_payload
+                        ),
+                        headers={
+                            "Content-Type": (
+                                "application/x-www-form-urlencoded"
+                            ),
+                            "Origin": ACADRE_BASE_URL,
+                            "Referer": redirect_url,
+                        },
+                        max_redirects=0,
+                        timeout=timeout_ms,
+                    )
+                )
+
+                confirmation_sent = True
+
+                try:
+
+                    if confirmation_response.status not in {
+                        301,
+                        302,
+                        303,
+                    }:
+
+                        raise RuntimeError(
+                            "ExecutePostCommitAction "
+                            "returnerede ikke det "
+                            "forventede redirect. "
+                            "HTTP-status: "
+                            f"{confirmation_response.status}"
+                        )
+
+                    location = (
+                        confirmation_response.headers.get(
+                            "location"
+                        )
+                    )
+
+                    if not location:
+
+                        raise RuntimeError(
+                            "ExecutePostCommitAction "
+                            "returnerede ingen Location-header."
+                        )
+
+                    redirect_url = urljoin(
+                        confirmation_url,
+                        location,
+                    )
+
+                finally:
+
+                    await confirmation_response.dispose()
+
+                # Fortsæt det eksisterende redirect-forløb.
+                continue
+
+            # ------------------------------------------------
+            # Ukendt side efter Gem.
+            # ------------------------------------------------
+
             raise RuntimeError(
                 "Acadre returnerede en uventet side "
                 f"efter Gem. URL: {redirect_url}"
